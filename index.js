@@ -1897,11 +1897,7 @@ app.get("/api/ai-status", (req, res) => {
     retryOn: [429, 503],
   });
 });
-app.get("/api/ai-status", (req, res) => {
-  res.json({
-    ...
-  });
-});
+
 
 // ─────────────────────────────────────────────────────────
 // 8C. EC200 DEVICE VOICE BOOKING
