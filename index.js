@@ -1897,6 +1897,19 @@ app.get("/api/ai-status", (req, res) => {
     retryOn: [429, 503],
   });
 });
+app.get("/api/ai-status", (req, res) => {
+  res.json({
+    ...
+  });
+});
+
+// ─────────────────────────────────────────────────────────
+// 8C. EC200 DEVICE VOICE BOOKING
+// ─────────────────────────────────────────────────────────
+require("./deviceVoice")(app, {
+  express, Type, db, getCatalog, resolveItems, cleanText, isValidPhone,
+  safePublish, MQTT_TOPIC_CMD, generateGeminiContent, getGeminiStatus,
+});
 
 // ─────────────────────────────────────────────────────────
 // 9. START SERVER
