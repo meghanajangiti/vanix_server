@@ -18,12 +18,11 @@ module.exports = function registerDeviceVoiceRoutes(app, deps) {
   }
 
   // Gemini does not accept AMR, so convert the EC200's compressed AMR to WAV here.
-  function amrToWav(buf) {
+  function runFfmpeg(buf, inputArgs) {
     return new Promise((resolve, reject) => {
-      if (!ffmpegPath) return reject(new Error("ffmpeg-static not installed"));
       const p = spawn(ffmpegPath, [
         "-hide_banner", "-loglevel", "error",
-        "-f", "amr", "-i", "pipe:0",
+        ...inputArgs, "-i", "pipe:0",
         "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1",
       ]);
       const out = [];
@@ -31,12 +30,36 @@ module.exports = function registerDeviceVoiceRoutes(app, deps) {
       p.stdout.on("data", (d) => out.push(d));
       p.stderr.on("data", (d) => (err += d));
       p.on("error", reject);
-      p.on("close", (code) =>
-        code === 0 ? resolve(Buffer.concat(out)) : reject(new Error("ffmpeg failed: " + err.slice(0, 300)))
-      );
+      p.on("close", (code) => {
+        const wav = Buffer.concat(out);
+        if (code === 0 && wav.length > 1000) resolve(wav);
+        else reject(new Error("ffmpeg failed (code " + code + "): " + err.slice(0, 300)));
+      });
       p.stdin.on("error", () => {});
       p.stdin.end(buf);
     });
+  }
+
+  async function amrToWav(buf) {
+    if (!ffmpegPath) {
+      const e = new Error("ffmpeg-static not installed (add it to package.json)");
+      e.voiceCode = "E1";
+      throw e;
+    }
+    const header = buf.slice(0, 9).toString("latin1");
+    const forced = header.startsWith("#!AMR-WB") ? ["-f", "amrwb"] : ["-f", "amr"];
+    try {
+      return await runFfmpeg(buf, forced);
+    } catch (e1) {
+      console.warn("[DEVICE VOICE] forced AMR decode failed, trying auto-detect:", e1.message,
+                   "| header:", JSON.stringify(header));
+      try {
+        return await runFfmpeg(buf, []);
+      } catch (e2) {
+        e2.voiceCode = "E2";
+        throw e2;
+      }
+    }
   }
 
   const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
@@ -112,18 +135,29 @@ Tasks:
    politely ask ONLY for the missing items (e.g. "Thanks Ravi. Please tell your 10-digit mobile number and preferred time.").
    If the audio was silent or unclear, ask them to speak again clearly.`;
 
-    const response = await generateGeminiContent({
-      operation: "device voice booking",
-      contents: [
-        { inlineData: { mimeType: mime, data: audioBuffer.toString("base64") } },
-        { text: prompt },
-      ],
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: schema,
-        thinkingConfig: { thinkingBudget: 0 },   // extraction needs no reasoning -> much faster
-      },
-    });
+    const contents = [
+      { inlineData: { mimeType: mime, data: audioBuffer.toString("base64") } },
+      { text: prompt },
+    ];
+    const baseConfig = { responseMimeType: "application/json", responseSchema: schema };
+
+    let response;
+    try {
+      response = await generateGeminiContent({
+        operation: "device voice booking",
+        contents,
+        // extraction needs no reasoning -> much faster
+        config: { ...baseConfig, thinkingConfig: { thinkingBudget: 0 } },
+      });
+    } catch (err) {
+      const msg = String(err?.message || err?.cause?.message || "");
+      if (/thinking/i.test(msg) || getGeminiStatus(err) === 400) {
+        console.warn("[DEVICE VOICE] retrying without thinkingConfig:", msg.slice(0, 200));
+        response = await generateGeminiContent({ operation: "device voice booking", contents, config: baseConfig });
+      } else {
+        throw err;
+      }
+    }
 
     const ai = JSON.parse(response.text || "{}");
     console.log("[DEVICE VOICE] transcript:", ai.transcript);
@@ -257,13 +291,16 @@ Tasks:
       console.log(`[DEVICE VOICE] ${deviceId} -> ${result.status}: ${result.display}`);
       res.json({ status: result.status, display: toScreenText(result.display) });
     } catch (err) {
-      console.error("[DEVICE VOICE ERROR]", err);
       const st = getGeminiStatus(err);
+      const code = err.voiceCode ||
+        (st === 429 || st === 503 ? "E4" : st === 400 || st === 401 || st === 403 ? "E5" : "E3");
+      console.error(`[DEVICE VOICE ERROR ${code}]`, err?.message || err, err?.cause?.message || "");
+      // E1 ffmpeg missing | E2 audio convert failed | E3 AI/other | E4 Gemini busy | E5 Gemini key/request
       res.json({
         status: "error",
-        display: st === 429 || st === 503
-          ? "Server is busy right now. Please tap and try again."
-          : "Sorry, something went wrong. Please tap and try again.",
+        display: code === "E4"
+          ? "Server is busy right now. Please tap RETRY."
+          : `Sorry, something went wrong (${code}). Please tap RETRY.`,
       });
     }
   });
