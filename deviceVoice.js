@@ -9,6 +9,42 @@ module.exports = function registerDeviceVoiceRoutes(app, deps) {
     safePublish, MQTT_TOPIC_CMD, generateGeminiContent, getGeminiStatus,
   } = deps;
 
+  const { spawn } = require("child_process");
+  let ffmpegPath = null;
+  try {
+    ffmpegPath = require("ffmpeg-static");
+  } catch (_) {
+    console.warn("[DEVICE VOICE] ffmpeg-static not installed - AMR audio cannot be converted");
+  }
+
+  // Gemini does not accept AMR, so convert the EC200's compressed AMR to WAV here.
+  function amrToWav(buf) {
+    return new Promise((resolve, reject) => {
+      if (!ffmpegPath) return reject(new Error("ffmpeg-static not installed"));
+      const p = spawn(ffmpegPath, [
+        "-hide_banner", "-loglevel", "error",
+        "-f", "amr", "-i", "pipe:0",
+        "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1",
+      ]);
+      const out = [];
+      let err = "";
+      p.stdout.on("data", (d) => out.push(d));
+      p.stderr.on("data", (d) => (err += d));
+      p.on("error", reject);
+      p.on("close", (code) =>
+        code === 0 ? resolve(Buffer.concat(out)) : reject(new Error("ffmpeg failed: " + err.slice(0, 300)))
+      );
+      p.stdin.on("error", () => {});
+      p.stdin.end(buf);
+    });
+  }
+
+  const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  const prettyDate = (iso) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || "");
+    return m ? `${parseInt(m[3], 10)} ${MONTHS[parseInt(m[2], 10) - 1]} ${m[1]}` : iso;
+  };
+
   const DEVICE_KEY = process.env.DEVICE_KEY || "change-me";
   const VOICE_MAX_BYTES = 3 * 1024 * 1024;
   const DEVICE_DRAFT_TTL_MS = 5 * 60 * 1000;
@@ -82,7 +118,11 @@ Tasks:
         { inlineData: { mimeType: mime, data: audioBuffer.toString("base64") } },
         { text: prompt },
       ],
-      config: { responseMimeType: "application/json", responseSchema: schema },
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: schema,
+        thinkingConfig: { thinkingBudget: 0 },   // extraction needs no reasoning -> much faster
+      },
     });
 
     const ai = JSON.parse(response.text || "{}");
@@ -130,15 +170,20 @@ Tasks:
       createdAt: new Date(),
     });
 
+    const name = cleanText(merged.visitorName);
+    const doctor = cleanText(item.name);
+    const room = cleanText(item.location);
+    const when = `${prettyDate(merged.appointmentDate)} at ${merged.appointmentTime}`;
+
     safePublish(
       MQTT_TOPIC_CMD,
-      `SMS:${merged.visitorPhone}:Booking #${apptId} with ${cleanText(item.name)} (${cleanText(item.location)}) confirmed for ${merged.appointmentDate} at ${merged.appointmentTime}.`
+      `SMS:${merged.visitorPhone}:Hi ${name}, your appointment #${apptId} with ${doctor} (${room}) is confirmed for ${when}.`
     );
 
     // Confirmation built from saved data so ID / room / time are always exact
     return {
       status: "booked",
-      display: `Booked #${apptId}. ${cleanText(item.name)}, ${cleanText(item.location)}, ${merged.appointmentDate} ${merged.appointmentTime}. SMS sent.`,
+      display: `Booked #${apptId} for ${name}. ${doctor}, ${room}, ${when}. SMS sent.`,
     };
   }
 
@@ -147,7 +192,8 @@ Tasks:
     res.json({ ok: true, keyConfigured: DEVICE_KEY !== "change-me" });
   });
 
-  app.post("/api/device/voice/chunk", express.raw({ type: "*/*", limit: "64kb" }), (req, res) => {
+  app.post("/api/device/voice/chunk", express.raw({ type: "*/*", limit: "128kb" }), (req, res) => {
+    console.log(`[DEVICE VOICE] chunk seq=${req.query.seq} bytes=${Buffer.isBuffer(req.body) ? req.body.length : "none"} ctype=${req.get("content-type")} key=${req.get("x-device-key") ? "present" : "MISSING"}`);
     if (!requireDeviceKey(req, res)) return;
     const { deviceId = "unknown", session } = req.query;
     const seq = parseInt(req.query.seq, 10);
@@ -172,24 +218,38 @@ Tasks:
 
   app.post("/api/device/voice/finish", async (req, res) => {
     if (!requireDeviceKey(req, res)) return;
-    const { deviceId = "unknown", session, chunks, mime = "audio/wav", category = "hospital" } = req.body || {};
+    const { deviceId = "unknown", session, chunks, mime = "audio/wav", category = "hospital", reset } = req.body || {};
     const up = voiceUploads.get(session);
     voiceUploads.delete(session);
 
-    if (!up || up.size < 4000 || (chunks && up.chunks.length !== Number(chunks))) {
-      return res.json({ status: "error", display: "Audio did not arrive fully. Please tap and speak again." });
+    if (!up || up.size < 1500 || (chunks && up.chunks.length !== Number(chunks))) {
+      return res.json({ status: "error", display: "Audio did not arrive fully. Please tap RETRY." });
     }
 
+    // New booking -> forget the previous caller's partial details
+    if (reset) deviceDrafts.delete(deviceId);
     const prev = deviceDrafts.get(deviceId);
     const draft = prev ? prev.draft : {};
 
+    const t0 = Date.now();
     try {
+      let audioBuffer = Buffer.concat(up.chunks);
+      let audioMime = mime;
+      const isAmr = /amr/i.test(mime) || audioBuffer.slice(0, 5).toString() === "#!AMR";
+      if (isAmr) {
+        const before = audioBuffer.length;
+        audioBuffer = await amrToWav(audioBuffer);
+        audioMime = "audio/wav";
+        console.log(`[DEVICE VOICE] AMR ${before} B -> WAV ${audioBuffer.length} B in ${Date.now() - t0} ms`);
+      }
+
       const result = await processDeviceVoice({
-        audioBuffer: Buffer.concat(up.chunks),
-        mime,
+        audioBuffer,
+        mime: audioMime,
         categoryKey: category,
         draft,
       });
+      console.log(`[DEVICE VOICE] AI + booking took ${Date.now() - t0} ms`);
 
       if (result.status === "missing") deviceDrafts.set(deviceId, { draft: result.draft, ts: Date.now() });
       else deviceDrafts.delete(deviceId);
